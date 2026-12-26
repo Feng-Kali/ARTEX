@@ -4168,9 +4168,9 @@ func activitySessionStore(t *Task, filter db.ActivitySessionFilter) (*db.Explora
 
 // activityHistory serves one reverse-paginated page of a session's activity history.
 // The latest page (no ?before) opens a session; ?before=<id> pulls the older page on
-// scroll-up. snapshot_cursor is the TASK-level max id at query time — the client uses
-// it to open the single task SSE at since=snapshot_cursor so history (id<=cursor) and
-// the live tail (id>cursor) meet with no gap and no overlap.
+// scroll-up. snapshot_cursor is the TASK-level publication cursor before the query — the
+// client opens the single task SSE at since=snapshot_cursor, so history and the live
+// tail meet with no gap, also for steps with a lower id that commit later.
 func (s *Server) activityHistory(w http.ResponseWriter, r *http.Request) {
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
@@ -4205,7 +4205,7 @@ func (s *Server) activityHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	// The browser tails only this task's broadcaster. Keep the SSE join cursor
 	// local even when the opened worker transcript comes from a related task.
-	snapshot, err := t.Store.ActivityMaxID()
+	snapshot, err := t.Store.ActivityCursor()
 	if err != nil {
 		log.Printf("[activity/history] task=%s session=%s snapshot: %v", t.ID, sess, err)
 		writeErr(w, 500, err.Error())
@@ -4488,8 +4488,7 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no") // disable proxy buffering
 
 	// Subscribe BEFORE opening the stream and replaying history so events in
-	// between aren't lost; dedup the overlap by skipping channel events whose
-	// id was already replayed.
+	// between aren't lost: each one makes the loop below read the DB again.
 	ch, unsub := s.engine.Broadcaster().Subscribe(t.ID)
 	defer unsub()
 
@@ -4503,38 +4502,38 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	// auto-reconnect (see cursor precedence above).
 	sendSSE := func(a db.Activity) {
 		b, _ := json.Marshal(activityDTO(a))
-		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", a.ID, b)
+		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", since, b)
 		flusher.Flush()
 	}
 
-	// Compensate the DB backlog after `since` in batches until caught up. This is the
-	// gap between the history snapshot and the live tail — NOT the first-page history
-	// (that's the /activity/history endpoint). A long task can have far more than one
-	// batch, so loop instead of a single fixed read; on a query error log it and close
-	// so the client reconnects and retries from its last id (broadcast is lossy — the
-	// DB is the source of truth). The Broadcaster keeps buffering live events meanwhile;
-	// the id<=since skip below drops any that this replay already covered.
-	const replayBatch = 500
-	for {
-		items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
-		if err != nil {
-			log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
-			return
-		}
-		for _, a := range items {
-			if !s.sessionOK(tok) {
-				return
+	// Replay and live tail read the same thing: the steps published after `since`,
+	// in batches until caught up. The DB is the source of truth. A broadcast is
+	// lossy and can come in another order than the commits, so it only says when to
+	// read. On a query error log it and close, so the client reconnects and retries
+	// from its last cursor.
+	const batch = 500
+	sendPublished := func() bool {
+		for {
+			items, err := t.Store.ActivityPublished(intentPtr, since, batch)
+			if err != nil {
+				log.Printf("[activity/stream] task=%s since=%d: %v", t.ID, since, err)
+				return false
 			}
-			sendSSE(a)
-		}
-		if cursor > since {
-			since = cursor
-		}
-		if len(items) < replayBatch {
-			break
+			for _, a := range items {
+				if !s.sessionOK(tok) {
+					return false
+				}
+				since = a.PubSeq
+				sendSSE(a)
+			}
+			if len(items) < batch {
+				return true
+			}
 		}
 	}
-	flusher.Flush()
+	if !sendPublished() {
+		return
+	}
 
 	ctx := r.Context()
 	ping := time.NewTicker(20 * time.Second)
@@ -4547,16 +4546,20 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			if !ok || !s.sessionOK(tok) {
 				return
 			}
-			if a.ID <= since {
-				continue // already replayed
+			if a.ID != 0 {
+				if !sendPublished() {
+					return
+				}
+				continue
 			}
+			// A notice for a step that could not be stored is not in the DB.
 			if intentPtr != nil && (a.NodeID == nil || *a.NodeID != *intentPtr) {
 				continue // scoped session: only this intent's steps
 			}
-			since = a.ID
 			sendSSE(a)
 		case <-ping.C:
-			if !s.sessionOK(tok) {
+			// Also picks up a step whose broadcast was dropped.
+			if !s.sessionOK(tok) || !sendPublished() {
 				return
 			}
 			fmt.Fprint(w, ": ping\n\n")
