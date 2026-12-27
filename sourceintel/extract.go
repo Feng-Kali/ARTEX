@@ -441,6 +441,7 @@ var (
 	rePHPActionRef = regexp.MustCompile(`["'](?:\w*\\)*(\w+)@(\w+)["']`)
 
 	reInlineHandler = regexp.MustCompile(`=>|\bfunction\b[^(]*\(`)
+	reGoInlineFunc  = regexp.MustCompile(`\bfunc\s*\(`)
 	// The object in front of the call that declares a route.
 	reRouteObject = regexp.MustCompile(`([\w$]+)\s*\.\s*\w+\s*\(\s*["'` + "`" + `]`)
 
@@ -732,16 +733,19 @@ func extractGoRoutes(relPath string, lines []string) []SourceRoute {
 		}
 		if m := reGoRouterVerb.FindStringSubmatch(line); m != nil {
 			rpath := normalizeRoutePath(m[2])
-			handler := lastArgument(line[strings.Index(line, m[0])+len(m[0]):])
-			if strings.HasPrefix(handler, "func(") {
+			rest := line[strings.Index(line, m[0])+len(m[0]):]
+			handler := lastArgument(rest)
+			if reGoInlineFunc.MatchString(handler) {
 				handler = "inline"
+			} else {
+				handler = inlineHandler(redactGoHandlerLiterals(handler), rest)
 			}
 			routes = append(routes, SourceRoute{
 				Method:   normalizeHTTPMethod(m[1]),
 				Path:     rpath,
 				File:     relPath,
 				Line:     i + 1,
-				Handler:  extractLastHandlerArg(handler),
+				Handler:  handler,
 				AuthHint: classifyAuthHint(rpath, line),
 			})
 		}
@@ -774,6 +778,64 @@ func lastArgument(rest string) string {
 		}
 	}
 	return strings.TrimSpace(rest[start:])
+}
+
+// redactGoHandlerLiterals masks string, rune, raw string, and standalone numeric
+// literals inside a Go handler expression so secrets or config values passed to
+// middleware wrappers are not exported verbatim in route JSON.
+func redactGoHandlerLiterals(handler string) string {
+	var b strings.Builder
+	b.Grow(len(handler))
+	for i := 0; i < len(handler); i++ {
+		c := handler[i]
+		if c == '"' || c == '\'' || c == '`' {
+			quote := c
+			i++
+			for i < len(handler) {
+				ch := handler[i]
+				if ch == '\\' && quote != '`' {
+					i += 2
+					continue
+				}
+				if ch == quote {
+					break
+				}
+				i++
+			}
+			b.WriteByte(quote)
+			b.WriteString("<redacted>")
+			b.WriteByte(quote)
+			continue
+		}
+		if c >= '0' && c <= '9' {
+			prevIdent := i > 0 && isIdentChar(handler[i-1])
+			if !prevIdent {
+				for i < len(handler) {
+					ch := handler[i]
+					if (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') ||
+						ch == '_' || ch == '.' || ch == 'x' || ch == 'X' || ch == 'o' || ch == 'O' ||
+						ch == 'b' || ch == 'B' || ch == 'p' || ch == 'P' || ch == 'i' {
+						if (ch == 'e' || ch == 'E' || ch == 'p' || ch == 'P') && i+1 < len(handler) && (handler[i+1] == '+' || handler[i+1] == '-') {
+							i += 2
+							continue
+						}
+						i++
+						continue
+					}
+					break
+				}
+				i--
+				b.WriteString("<num>")
+				continue
+			}
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func isIdentChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
 
 func extractLastHandlerArg(args string) string {

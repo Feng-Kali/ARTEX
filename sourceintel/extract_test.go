@@ -760,6 +760,52 @@ func f() { http.HandleFunc("/wrong-sibling", h) }
 	}
 }
 
+func TestExtractGoRoutesMiddlewareWrappedHandlers(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root, "routes.go", `package main
+import (
+	"os/exec"
+	"github.com/gin-gonic/gin"
+)
+func register(r *gin.Engine, s *Server) {
+	r.POST("/exec", auth(s.execCmd, "super-secret-token"))
+	r.POST("/raw", auth(s.handleV2, `+"`raw-api-key`"+`))
+	r.POST("/limit", rateLimit(s.execCmd, 8443, 3.14))
+	r.POST("/run", auth(func(c *gin.Context) { exec.Command("sh", "-c", c.Query("cmd")) }))
+	r.POST("/wrap", mw(func(c *gin.Context) { exec.Command(a, b) }))
+}
+`)
+	surf, err := ExtractDir(root, ExtractOptions{})
+	if err != nil {
+		t.Fatalf("ExtractDir: %v", err)
+	}
+	got := map[string]string{}
+	for _, rt := range surf.Routes {
+		got[rt.Path] = rt.Handler
+	}
+	want := map[string]string{
+		"/exec":  `auth(s.execCmd, "<redacted>")`,
+		"/raw":   "auth(s.handleV2, `<redacted>`)",
+		"/limit": `rateLimit(s.execCmd, <num>, <num>)`,
+		"/run":   "inline",
+		"/wrap":  "inline",
+	}
+	for path, wantH := range want {
+		if got[path] != wantH {
+			t.Errorf("route %s: got handler %q, want %q", path, got[path], wantH)
+		}
+	}
+	rawJSON, err := json.Marshal(surf.Routes)
+	if err != nil {
+		t.Fatalf("json.Marshal(routes): %v", err)
+	}
+	for _, leaked := range []string{"super-secret-token", "raw-api-key", "8443", "3.14"} {
+		if strings.Contains(string(rawJSON), leaked) {
+			t.Errorf("exported route JSON leaked literal %q: %s", leaked, rawJSON)
+		}
+	}
+}
+
 func TestBraceDeltaOutsideStringsGoRawBacktick(t *testing.T) {
 	opens, closes := braceDeltaOutsideStrings("sep := `\\`; if ok {")
 	if opens != 1 || closes != 0 {
