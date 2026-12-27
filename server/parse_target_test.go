@@ -1,9 +1,13 @@
 package server
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 func TestParseTargetURLFollowedByPunctuation(t *testing.T) {
@@ -197,5 +201,363 @@ func TestParseTargetForTaskRespectsAppScopeAndAndroidProfile(t *testing.T) {
 	}
 	if scheme, host, port, ok := parseTargetForTask("Assess com.example.shop backend api.target.io", appScopes, true); !ok || scheme != "https" || host != "api.target.io" || port != 443 {
 		t.Errorf("parseTargetForTask bare backend = (%q, %q, %d, %v); want (https, api.target.io, 443, true)", scheme, host, port, ok)
+	}
+}
+
+func TestParseTargetPrefersURLOverIncidentalNames(t *testing.T) {
+	cases := []struct {
+		text   string
+		scheme string
+		host   string
+		port   int
+	}{
+		// A path, a file or a product before the URL is not the target.
+		{"Test SQLi on /login.php at http://juiceshop:3000", "http", "juiceshop", 3000},
+		{"Test SQLi on login.php at http://juiceshop:3000", "http", "juiceshop", 3000},
+		{"Target login.do at http://juiceshop:3000", "http", "juiceshop", 3000},
+		{"Test admin/login.do at https://shop.example.com", "https", "shop.example.com", 443},
+		{"Follow notes.md, then test http://juiceshop:3000", "http", "juiceshop", 3000},
+		{"Test the ASP.NET login at https://shop.example.com", "https", "shop.example.com", 443},
+		{"Mail admin@example.org, then test https://shop.example.com", "https", "shop.example.com", 443},
+		{"Assess http://juiceshop:3000 and compare with example.com", "http", "juiceshop", 3000},
+		// A URL on the named target is more precise than the bare name.
+		{"Target example.com, start at https://app.example.com:8443/login", "https", "app.example.com", 8443},
+		// An excluded name is not the target.
+		{"Do not target example.org; test https://shop.example.com", "https", "shop.example.com", 443},
+		{"Do not use https://docs.example.org; test https://shop.example.com", "https", "shop.example.com", 443},
+		{"Do not brute force the login at https://shop.example.com", "https", "shop.example.com", 443},
+		{"Do not brute force the login at https://shop.example.com; use https://docs.example.org for reference", "https", "shop.example.com", 443},
+		{"Exclude a.example.org and https://b.example.org; test https://shop.example.com", "https", "shop.example.com", 443},
+		{"Exclude https://a.example.org, https://b.example.org; test https://shop.example.com", "https", "shop.example.com", 443},
+		{"Exclude a.example.org and b.example.org; test shop.example.com", "https", "shop.example.com", 443},
+		{"Exclude *.example.org and test https://shop.example.com", "https", "shop.example.com", 443},
+		// A limit on an action or a part, or a double negation, excludes no host.
+		{"Do not test https://example.com/admin. Resolver https://resolver.example.net", "https", "example.com", 443},
+		{"Do not scan https://example.com at night; resolver https://resolver.example.net", "https", "example.com", 443},
+		{"Do not exclude https://example.com; resolver https://resolver.example.net", "https", "example.com", 443},
+		{"Do not scan example.com at night; report to ops.example.org", "https", "example.com", 443},
+		{"Target example.com:8443; do not touch https://example.com/admin", "https", "example.com", 8443},
+		// A name served from the URL, or a product, is not the target.
+		{"Target example.com staging environment at https://staging.example.org", "https", "staging.example.org", 443},
+		{"Target the staging.example.com login, hosted at https://shop.example.org", "https", "shop.example.org", 443},
+		{"Target ASP.NET application https://shop.example.com", "https", "shop.example.com", 443},
+		// A name the text calls the target wins over a later reference URL.
+		{"Target 10.0.0.1.dns.example:8080; docs at https://docs.example.org", "http", "10.0.0.1.dns.example", 8080},
+		{"Full pentest of *.shop.example. Resolve names with DoH at https://resolver.example.net/resolve.", "https", "shop.example", 443},
+		{"Target example.com; use https://search.example.net for OSINT", "https", "example.com", 443},
+		{"Target 10.0.0.5:8080, check https://example.org later", "http", "10.0.0.5", 8080},
+		// File names are skipped, longer names under the same TLDs are not.
+		{"Read notes.md and report.pdf, then test example.com", "https", "example.com", 443},
+		{"Test www.example.com.py", "https", "www.example.com.py", 443},
+	}
+	for _, c := range cases {
+		scheme, host, port, ok := parseTarget(c.text)
+		if !ok || scheme != c.scheme || host != c.host || port != c.port {
+			t.Errorf("parseTarget(%q) = %q, %q, %d, %v; want %q, %q, %d, true",
+				c.text, scheme, host, port, ok, c.scheme, c.host, c.port)
+		}
+	}
+	if _, h, _, ok := parseTarget("Summarise README.md and config.yml"); ok {
+		t.Errorf("file names only: got target %q", h)
+	}
+}
+
+// The URL of the target is also what the start-up fingerprint fetches.
+func TestTargetCandidatesURLSpellings(t *testing.T) {
+	for text, want := range map[string]string{
+		"Test HTTP://app.example.com/x; docs at https://docs.example.org": "HTTP://app.example.com/x",
+		"Test [https://app.example.com/x](https://app.example.com/x) now": "https://app.example.com/x",
+		"Test [http://[::1]](x)": "http://[::1]",
+		"Test http://[fe80::1%25eth0]/a or https://app.example.com/x": "https://app.example.com/x",
+		"Test http://[fe80::1%25eth0]/a":                              "http://[fe80::1%25eth0]/a",
+		"Test https://app.example.com/?a[0][1]=x":                     "https://app.example.com/?a[0][1]=x",
+		"Do not test https://app.example.com/admin":                   "", // the host stays, the page is not fetched
+	} {
+		if c := targetCandidates(text, nil, false); len(c) == 0 || c[0].url != want {
+			t.Errorf("targetCandidates(%q) = %+v, want %s first", text, c, want)
+		}
+	}
+}
+
+// A host that the text excludes is never a target, however long the list is and
+// whether or not another target is named.
+func TestExcludedHostIsNeverATarget(t *testing.T) {
+	var long []string
+	for i := range 40 {
+		long = append(long, fmt.Sprintf("host%02d.example.com", i))
+	}
+	for text, want := range map[string]string{
+		"Do not use https://docs.example.org; target shop.example.com":                              "shop.example.com",
+		"Do not use https://docs.example.org/guide; target shop.example.com":                        "shop.example.com",
+		"Don’t test https://docs.example.org, test https://shop.example.com":                        "shop.example.com",
+		"Out of scope:\n- docs.example.org\n- www.example.org\n\nTarget: shop.example.com":          "shop.example.com",
+		"docs.example.org is out of scope; test shop.example.com":                                   "shop.example.com",
+		"https://a.example.org and https://b.example.org are out of scope. Test shop.example.com":   "shop.example.com",
+		"docs.example.org (out of scope), shop.example.com":                                         "shop.example.com",
+		"Test https://docs.example.org/x and shop.example.com. Do not use docs.example.org.":        "shop.example.com",
+		"Do not test " + strings.Join(long, ", ") + "; test shop.example.org":                       "shop.example.org",
+		"Exclude https://" + strings.Join(long, ", https://") + " and b.example.net; test 10.0.0.7": "10.0.0.7",
+		"Do not test https://docs.example.org":                                                      "",
+		"Test everything except example.com":                                                        "",
+		"docs.example.org is out of scope":                                                          "",
+		// A name glued to a URL ends where the URL starts.
+		"Test 10.0.0.1.dns.examplehttps://10.0.0.1.dns.example": "10.0.0.1.dns.example",
+		// These exclude nothing.
+		"shop.example.com is not out of scope":                                         "shop.example.com",
+		"Test https://shop.example.com, out of scope: https://docs.example.org":        "shop.example.com",
+		"Audit https://shop.example.com/a; https://shop.example.com/b is out of scope": "shop.example.com",
+		"Audit https://shop.example.com and do not test the payment page":              "shop.example.com",
+	} {
+		c := targetCandidates(text, nil, false)
+		if len(c) == 0 && want != "" || slices.ContainsFunc(c, func(c seedTarget) bool { return c.host != want }) {
+			t.Errorf("targetCandidates(%q) = %+v, want only %q", text, c, want)
+		}
+		if _, host, _, ok := parseInitialGoalTarget(text, nil, false); ok && host != want {
+			t.Errorf("parseInitialGoalTarget(%q) grants %s", text, host)
+		}
+	}
+}
+
+// A negating word directly before an exclusion excludes nothing.
+func TestParseTargetNegatedExclusion(t *testing.T) {
+	check := func(text, want string) {
+		t.Helper()
+		if _, host, _, _ := parseTarget(text); host != want {
+			t.Errorf("parseTarget(%q) = %s, want %s", text, host, want)
+		}
+	}
+	for _, cue := range []string{"not", "never", "don't", "not test", "except", "exclude", "excluded", "excluding", "avoid", "skip", "without", "out of scope"} {
+		check(cue+" https://example.com; test https://shop.example.com", "shop.example.com")
+		for _, neg := range []string{"no", "nothing is", "not", "never", "don't", "shouldn’t", "cannot", "avoid", "skip", "without", "except", "ไม่ต้อง", "อย่า", "不要"} {
+			check(neg+" "+cue+" https://example.com; resolver https://resolver.example.net", "example.com")
+			check(neg+" "+cue+" example.com; report to ops.example.org", "example.com")
+		}
+	}
+}
+
+func TestFirstPermittedTarget(t *testing.T) {
+	rule := func(kind, pattern string) db.AssetInterceptRule {
+		return db.AssetInterceptRule{Enabled: true, Kind: kind, Pattern: pattern}
+	}
+	type rules = []db.AssetInterceptRule
+	disabled := rule("exact_domain", "disabled.example")
+	disabled.Enabled = false
+	cases := []struct {
+		name         string
+		text         string
+		block, allow rules
+		want         string // host, "" for none
+	}{
+		{"denied name is skipped for the URL", "Target denied.example.com; see https://shop.example.org", rules{rule("exact_domain", "denied.example.com")}, nil, "shop.example.org"},
+		{"denied URL is skipped for the next one", "Test https://denied.example.com:8443/a and https://shop.example.org", rules{rule("domain_suffix", "denied.example.com")}, nil, "shop.example.org"},
+		{"denied only", "Test https://denied.example.com", rules{rule("exact_domain", "denied.example.com")}, nil, ""},
+		{"block wins over an exact allow rule", "Test the shop", rules{rule("exact_domain", "denied.example.com")}, rules{rule("exact_domain", "denied.example.com"), rule("exact_domain", "shop.example.org")}, "shop.example.org"},
+		{"denied URL does not promote an incidental name", "Test the ASP.NET app at https://denied.example.com, not https://shop.example.org", rules{rule("exact_domain", "denied.example.com")}, nil, ""},
+		{"denied name does not promote an excluded URL", "Target denied.example.com; do not use https://shop.example.org", rules{rule("exact_domain", "denied.example.com")}, nil, ""},
+		{"named domain after its denied URL", "Target example.com; start at https://denied.example.com", rules{rule("exact_domain", "denied.example.com")}, nil, "example.com"},
+		{"denied name does not promote a URL listed as excluded", "Target denied.example.com; exclude a.example.org and https://b.example.org", rules{rule("exact_domain", "denied.example.com")}, nil, ""},
+		{"negation inside a URL is not prose", "Test https://denied.example.com/not-found and https://shop.example.org", rules{rule("exact_domain", "denied.example.com")}, nil, "shop.example.org"},
+		{"negation inside a host name is not prose", "Test not.example.com and shop.example.org", rules{rule("exact_domain", "not.example.com")}, nil, "shop.example.org"},
+		{"block rule on the stored root URL", "Test the app", rules{rule("exact_url", "https://app.example.com")}, rules{rule("exact_domain", "app.example.com")}, ""},
+		{"denied name does not promote an excluded one", "Test denied.example.com but never shop.example.org", rules{rule("exact_domain", "denied.example.com")}, nil, ""},
+		{"outside the allow rules", "Use https://resolver.example.net; assess https://example.com", nil, rules{rule("domain_suffix", "example.com")}, "example.com"},
+		{"text choice among exact allow rules", "Test https://b.example.com", nil, rules{rule("exact_domain", "a.example.com"), rule("exact_domain", "b.example.com")}, "b.example.com"},
+		{"exact rule when the text names no permitted target", "See https://resolver.example.net", nil, rules{disabled, rule("cidr", "10.0.0.0/24"), rule("exact_ip", "2001:DB8::7")}, "2001:db8::7"},
+		{"exact URL rule", "Test the login", nil, rules{rule("exact_url", "http://app.local:8080/login")}, "app.local"},
+	}
+	for _, c := range cases {
+		got, ok := firstPermittedTarget(c.text, targetCandidates(c.text, nil, false), c.block, c.allow)
+		if got.host != c.want || ok != (c.want != "") {
+			t.Errorf("%s: got %+v, %v; want host %q", c.name, got, ok, c.want)
+		}
+	}
+}
+
+// What the text excludes is never the root target, also when an exact allow
+// rule of the task names it. Without another target there is none.
+func TestExcludedTargetIsNotSeededFromAllowRule(t *testing.T) {
+	type rules = []db.AssetInterceptRule
+	domain := func(p string) db.AssetInterceptRule {
+		return db.AssetInterceptRule{Enabled: true, Kind: "exact_domain", Pattern: p}
+	}
+	ip := func(p string) db.AssetInterceptRule {
+		return db.AssetInterceptRule{Enabled: true, Kind: "exact_ip", Pattern: p}
+	}
+	page := func(p string) db.AssetInterceptRule {
+		return db.AssetInterceptRule{Enabled: true, Kind: "exact_url", Pattern: p}
+	}
+	cases := []struct {
+		name, text string
+		allow      rules
+		want       string // root URL, "" for none
+	}{
+		{"domain", "Test the shop. Do not test docs.example.org.", rules{domain("docs.example.org")}, ""},
+		{"domain, other rule", "Do not test docs.example.org.", rules{domain("docs.example.org"), domain("shop.example.com")}, "https://shop.example.com"},
+		{"domain excluded behind its name", "docs.example.org is out of scope.", rules{domain("docs.example.org")}, ""},
+		{"domain in another spelling", "Do not test Docs.Example.ORG", rules{domain("docs.example.org.")}, ""},
+		{"internationalized domain", "Do not test bücher.example.", rules{domain("xn--bcher-kva.example")}, ""},
+		{"domain in quotes", "Exclude `docs.example.org`, `www.example.org`.", rules{domain("docs.example.org"), domain("www.example.org")}, ""},
+		{"subdomain of an excluded domain", "Do not test example.org.", rules{domain("docs.example.org")}, ""},
+		{"parent of an excluded domain", "Do not test docs.example.org.", rules{domain("example.org")}, "https://example.org"},
+		{"domain and a rule for its URL", "Do not test docs.example.org.", rules{page("https://docs.example.org/login")}, ""},
+		{"single-label host", "Do not test juiceshop.", rules{page("http://juiceshop:3000/")}, ""},
+		{"limit on an action", "Do not brute force juiceshop.", rules{page("http://juiceshop:3000/")}, "http://juiceshop:3000"},
+		{"passed over in the text", "Target blocked.example.com; do not use the docs at https://docs.example.org", rules{domain("docs.example.org")}, ""},
+
+		{"IPv4", "Do not test 10.0.0.5.", rules{ip("10.0.0.5")}, ""},
+		{"IPv6 in another spelling", "Do not test 2001:DB8:0::7.", rules{ip("2001:db8::7")}, ""},
+		{"IPv6 URL", "Do not test http://[2001:db8::7]:80/", rules{ip("2001:db8::7")}, ""},
+		{"network", "Exclude 10.0.0.0/24.", rules{ip("10.0.0.5"), ip("10.0.1.5")}, "http://10.0.1.5"},
+		{"IPv6 network", "Exclude 2001:db8::/32", rules{ip("2001:db8::7")}, ""},
+		{"range", "Exclude 10.0.0.1-10.0.0.20 and 10.0.0.40-50.", rules{ip("10.0.0.5"), ip("10.0.0.45"), ip("10.0.0.30")}, "http://10.0.0.30"},
+
+		{"URL", "Do not test https://docs.example.org", rules{page("https://docs.example.org")}, ""},
+		{"URL and a rule for its domain", "Do not use https://docs.example.org/guide.", rules{domain("docs.example.org")}, ""},
+		{"excluded page", "Do not test https://shop.example.com/admin.", rules{page("https://shop.example.com/admin")}, ""},
+		{"page below an excluded one", "Do not test shop.example.com/admin", rules{page("https://shop.example.com/admin/users?id=1")}, ""},
+		{"excluded page, another page", "Do not test https://shop.example.com/admin.", rules{page("https://shop.example.com/administration")}, "https://shop.example.com"},
+		{"excluded page, its host", "Do not test https://shop.example.com/admin.", rules{domain("shop.example.com")}, "https://shop.example.com"},
+
+		{"port", "Do not test shop.example.com:8443.", rules{page("https://shop.example.com:8443/login")}, ""},
+		{"port, another port", "Do not test shop.example.com:8443.", rules{page("https://shop.example.com/login")}, "https://shop.example.com"},
+		{"default port", "Do not test shop.example.com:443.", rules{domain("shop.example.com")}, ""},
+
+		{"wildcard", "Do not test *.example.org.", rules{domain("docs.example.org")}, ""},
+		{"wildcard and its own name", "Do not test *.example.org.", rules{domain("example.org")}, ""},
+		{"wildcard behind its name", "*.example.org is out of scope", rules{domain("a.docs.example.org")}, ""},
+		{"wildcard URL", "Exclude https://*.example.org", rules{domain("docs.example.org")}, ""},
+		{"all other hosts", "Target blocked.example.com; all other *.example.org are out of scope", rules{domain("docs.example.org")}, ""},
+		{"wildcard of another domain", "Do not test *.example.org.", rules{domain("notexample.org")}, "https://notexample.org"},
+	}
+	block := rules{domain("blocked.example.com")}
+	for _, c := range cases {
+		got, ok := firstPermittedTarget(c.text, targetCandidates(c.text, nil, false), block, c.allow)
+		if ok != (c.want != "") || ok && got.rootURL() != c.want {
+			t.Errorf("%s: %q gives %+v, %v; want %q", c.name, c.text, got, ok, c.want)
+		}
+	}
+}
+
+// Ports, networks, ranges and wildcards exclude the targets of the text too.
+func TestExclusionKindsApplyToTextTargets(t *testing.T) {
+	for text, want := range map[string]string{
+		"Exclude 10.0.0.0/24; test shop.example.com":                           "https://shop.example.com",
+		"Exclude 10.0.0.1-10.0.0.20; test shop.example.com":                    "https://shop.example.com",
+		"Exclude 10.0.0.1 - 10.0.0.20; test shop.example.com":                  "https://shop.example.com",
+		"Test 10.0.0.5. Do not test 10.0.0.0/24.":                              "",
+		"Test https://shop.example.com. Do not test shop.example.com:443.":     "",
+		"Test https://shop.example.com. Do not test shop.example.com:8443.":    "https://shop.example.com",
+		"Exclude *.example.org; see https://docs.example.org":                  "",
+		"Test https://a.example.com; all other *.example.com are out of scope": "https://a.example.com",
+		"Test example.com. Do not test *.example.com.":                         "https://example.com",
+		"Do not use `docs.example.org`; test shop.example.com":                 "https://shop.example.com",
+		"Scan 10.0.0.1-10.0.0.20":                                              "http://10.0.0.1",
+	} {
+		got := ""
+		if c := targetCandidates(text, nil, false); len(c) > 0 {
+			got = c[0].rootURL()
+		}
+		if got != want {
+			t.Errorf("targetCandidates(%q) = %q, want %q", text, got, want)
+		}
+	}
+}
+
+// A page the text excludes is not fetched at start, whatever names it.
+func TestExcludedPageIsNotFetched(t *testing.T) {
+	rule := func(p string) []db.AssetInterceptRule {
+		return []db.AssetInterceptRule{{Enabled: true, Kind: "exact_url", Pattern: p}}
+	}
+	for _, c := range []struct {
+		text  string
+		allow []db.AssetInterceptRule
+		want  string
+	}{
+		{"Test https://shop.example.com/admin/users. Do not test https://shop.example.com/admin.", nil, ""},
+		{"Do not scan https://shop.example.com/ at night", rule("https://shop.example.com/"), ""},
+		{"Test https://shop.example.com/a, do not test https://shop.example.com/b", nil, "https://shop.example.com/a"},
+		{"Test https://shop.example.com/a", rule("https://shop.example.com/a"), "https://shop.example.com/a"},
+	} {
+		got, ok := firstPermittedTarget(c.text, targetCandidates(c.text, nil, false), nil, c.allow)
+		if !ok || got.host != "shop.example.com" || got.url != c.want {
+			t.Errorf("%q: got %+v, %v; want URL %q", c.text, got, ok, c.want)
+		}
+	}
+}
+
+// A new task never takes a denied domain as its root target.
+func TestPermittedSeedTargetReadsTaskRules(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	if m.pg == nil {
+		db.SkipNoPG(t)
+	}
+	task, err := m.CreateTaskWithOptions("", "Target denied.example.com; see https://shop.example.org", db.TaskCreateOptions{
+		InterceptRules: []db.TaskInterceptRuleInput{{Enabled: true, Action: "block", Kind: "exact_domain", Pattern: "denied.example.com"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+	s := &Server{m: m}
+	if got, ok := s.permittedSeedTarget(task, task.Goal); !ok || got.host != "shop.example.org" {
+		t.Fatalf("got %+v, %v; want shop.example.org", got, ok)
+	}
+	if got, ok := s.permittedSeedTarget(task, "Target denied.example.com"); ok {
+		t.Fatalf("a denied domain was chosen: %+v", got)
+	}
+
+	// An exclusion at the end of the description, without a full stop, holds for
+	// the allow rule that names the same host.
+	excluded, err := m.CreateTaskWithOptions("Do not test docs.example.org", "Audit the shop", db.TaskCreateOptions{
+		InterceptRules: []db.TaskInterceptRuleInput{{Enabled: true, Action: "allow", Kind: "exact_domain", Pattern: "docs.example.org"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(excluded.ID, DeleteTaskOptions{}) })
+	if got, ok := s.permittedSeedTarget(excluded, taskText(excluded.Description, excluded.Goal)); ok {
+		t.Fatalf("an excluded domain was chosen from the allow rule: %+v", got)
+	}
+	if got, ok := s.permittedSeedTarget(excluded, "Audit the shop"); !ok || got.host != "docs.example.org" {
+		t.Fatalf("got %+v, %v; want docs.example.org from the allow rule", got, ok)
+	}
+}
+
+// The end of the description and the start of the goal are not one sentence.
+func TestTaskTextKeepsDescriptionAndGoalApart(t *testing.T) {
+	for _, c := range []struct{ description, goal, want string }{
+		{"Do not test docs.example.org", "Audit https://shop.example.com", "shop.example.com"},
+		{"Do not test docs.example.org", "shop.example.com is the target", "shop.example.com"},
+		{"Do not test docs.example.org", "Audit the shop", ""},
+	} {
+		if _, host, _, _ := parseTarget(taskText(c.description, c.goal)); host != c.want {
+			t.Errorf("%q + %q: got %q, want %q", c.description, c.goal, host, c.want)
+		}
+	}
+}
+
+// A narrower exclusion takes neither the root nor the operator scope from a
+// wide target.
+func TestNarrowExclusionKeepsWideTarget(t *testing.T) {
+	for _, c := range []struct{ goal, root, scope string }{
+		// A wildcard goal never got an operator scope: it names no exact host.
+		{"Target *.example.com, do not test admin.example.com", "https://example.com", ""},
+		{"Target example.com, do not test admin.example.com", "https://example.com", "example.com"},
+		{"Target example.com, out of scope: https://example.com/admin", "https://example.com", "example.com"},
+		{"Target https://example.com, out of scope: https://example.com/admin", "https://example.com", "example.com"},
+		{"Target example.com, do not test example.com:8443", "https://example.com", "example.com"},
+		{"Target 10.0.0.5, do not test 10.0.0.6", "http://10.0.0.5", "10.0.0.5"},
+	} {
+		got := ""
+		if t := targetCandidates(c.goal, nil, false); len(t) > 0 {
+			got = t[0].rootURL()
+		}
+		if _, scope, _, _ := parseInitialGoalTarget(c.goal, nil, false); got != c.root || scope != c.scope {
+			t.Errorf("%q: root %q, scope %q; want %q, %q", c.goal, got, scope, c.root, c.scope)
+		}
 	}
 }
