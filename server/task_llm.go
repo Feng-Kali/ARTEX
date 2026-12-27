@@ -57,6 +57,23 @@ type taskLLMRuntime struct {
 	agentKey string
 	// noEscalation: the calls ignore the stall escalation found in their context.
 	noEscalation bool
+	// skipBinding ignores the role's agent binding, so the role resolves to the
+	// task chain or the global profile. The goal decomposer's refusal fallback
+	// uses it after the bound profile refused the request.
+	skipBinding bool
+	// only, set on the goal decomposer's refusal fallback, is the one profile its
+	// calls may go to (0 = environment configuration). The session carries that
+	// profile's streaming mode and output cap, and the next profile in line may be
+	// the one that refused, so the calls stop instead of failing over.
+	only *int64
+}
+
+// binding returns the role's agent-bound provider unless skipBinding is set.
+func (r *taskLLMRuntime) binding() (llm.Provider, agent.Config, int64, bool) {
+	if r.skipBinding {
+		return nil, agent.Config{}, 0, false
+	}
+	return r.s.agentBindingProvider(r.agentKey)
 }
 
 type taskLLMError struct {
@@ -161,6 +178,19 @@ type taskLLMSelection struct {
 	escalation *stallEscalation
 }
 
+// onlyOn returns the selection restricted to profile id: a failover pool is
+// replaced by its head, and any other profile is an error.
+func (sel taskLLMSelection) onlyOn(id int64) (taskLLMSelection, error) {
+	if pool, ok := sel.provider.(*llmpool.Pool); ok {
+		head := pool.Head()
+		sel.provider, sel.sourceID, sel.healthProfileID = head.Prov, head.ID, head.ID
+	}
+	if sel.sourceID != id {
+		return sel, fmt.Errorf("%s is no longer available for the retry after a refusal", profileLabel(id))
+	}
+	return sel, nil
+}
+
 // llmProfilePin carries a per-run chain-head override through the call stack
 // (#85 per-intent rotation). The engine sets it when launching a worker run;
 // resolution stays within the task's chain and never bypasses failover state.
@@ -231,7 +261,7 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 	r.s.syncTaskLLMState(pt)
 	t, _ := r.s.m.Task(r.taskID)
 	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
-	prov, cfg, id, bound := r.s.agentBindingProvider(r.agentKey)
+	prov, cfg, id, bound := r.binding()
 	exhausted := !bound && len(pt.LLMProfileIDs) > 0 && pt.ActiveLLMProfileID == nil
 	if !exhausted && !r.noEscalation && stallEscalationFrom(ctx).apply(&sel) {
 		return sel, nil
@@ -274,6 +304,12 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 // the caller. If failover switches profiles, the change takes effect on the next
 // agent run (a fresh Session is built per run in captureRun).
 func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
+	return r.activeCfgFor(context.Background())
+}
+
+// activeCfgFor is activeCfg for a run whose ctx may pin a chain profile; it
+// honors the pin under the same condition as currentFor.
+func (r *taskLLMRuntime) activeCfgFor(ctx context.Context) (agent.Config, bool) {
 	taskNum, err := parseTaskID(r.taskID)
 	if err != nil {
 		return agent.Config{}, false
@@ -282,11 +318,15 @@ func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 	if err != nil || pt == nil {
 		return agent.Config{}, false
 	}
-	if _, cfg, _, ok := r.s.agentBindingProvider(r.agentKey); ok {
+	if _, cfg, _, ok := r.binding(); ok {
 		return cfg, true
 	}
 	if len(pt.LLMProfileIDs) > 0 && pt.ActiveLLMProfileID != nil {
-		if _, cfg, ok := r.s.providerForProfile(*pt.ActiveLLMProfileID); ok {
+		id := *pt.ActiveLLMProfileID
+		if pin, ok := llmProfilePinFrom(ctx); ok && slices.Contains(pt.ReadyLLMProfileIDs, pin) {
+			id = pin
+		}
+		if _, cfg, ok := r.s.providerForProfile(id); ok {
 			return cfg, true
 		}
 	}
@@ -324,7 +364,13 @@ func parseTaskID(id string) (int64, error) {
 // health for providers that are not the failover Pool.
 func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 	return taskLLMStreamHooks{
-		current: func(ctx context.Context) (taskLLMSelection, error) { return r.currentFor(ctx) },
+		current: func(ctx context.Context) (taskLLMSelection, error) {
+			sel, err := r.currentFor(ctx)
+			if err != nil || r.only == nil {
+				return sel, err
+			}
+			return sel.onlyOn(*r.only)
+		},
 		recordHealth: func(ctx context.Context, profileID int64, stream, committed bool, err error) {
 			if profileID == 0 || r.s == nil || r.s.llmHealth == nil {
 				return
@@ -341,6 +387,13 @@ func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 			}
 			if pt, getErr := r.s.m.pg.GetTask(taskNum); getErr == nil && pt != nil {
 				r.s.syncTaskLLMState(pt)
+			}
+			if r.only != nil {
+				// Without a next profile the caller stops with the cause.
+				if transition.Advanced {
+					r.s.emitTaskLLMTransition(selection.task, transition, cause)
+				}
+				return db.TaskLLMTransition{PreviousProfileID: transition.PreviousProfileID, ChainExhausted: transition.ChainExhausted}, nil
 			}
 			return transition, nil
 		},
@@ -752,7 +805,7 @@ func isRetryableStreamError(err error) bool {
 // CompactionWindow mirrors current()'s precedence so the context window always
 // matches the provider the role will actually stream on.
 func (r *taskLLMRuntime) CompactionWindow() int {
-	if _, cfg, _, ok := r.s.agentBindingProvider(r.agentKey); ok {
+	if _, cfg, _, ok := r.binding(); ok {
 		return cfg.CompactionWindow()
 	}
 	taskNum, err := parseTaskID(r.taskID)
